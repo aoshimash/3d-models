@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  models:
+    name: models (${{ matrix.project }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [build123d, cadquery]
+    defaults:
+      run:
+        working-directory: models/${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          working-directory: models/${{ matrix.project }}
+
+      # --locked fails when uv.lock no longer matches pyproject.toml.
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+
+      # The committed files under */output/ are the manifest of what the scripts must
+      # produce: delete them, run every script, and require each file to come back
+      # non-empty. Nothing is committed back, and geometry is not compared.
+      - name: Rebuild models
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: |
+          git ls-files -z -- '*/output/*' | xargs -0 rm -f
+          failed=0
+          for script in */*.py; do
+            case "$script" in
+              # Reads a third-party STEP file that is not in the repository.
+              poop-bucket-no-holes/*) continue ;;
+            esac
+            echo "::group::$script"
+            uv run --locked python "$script" || {
+              echo "::error file=models/$PROJECT/$script::script failed"
+              failed=1
+            }
+            echo "::endgroup::"
+          done
+          while IFS= read -r f; do
+            [ -s "$f" ] || {
+              echo "::error::expected output missing or empty: models/$PROJECT/$f"
+              failed=1
+            }
+          done < <(git ls-files -- '*/output/*')
+          exit "$failed"
